@@ -21,6 +21,12 @@ pub mod compact_ids {
 
     /// Identifier for EIP-7702 bytecode.
     pub const EIP7702_BYTECODE_ID: u8 = 4;
+
+    /// Identifier for [`Rwasm`](revm_primitives::Bytecode::OwnableAccount).
+    pub const OWNABLE_ACCOUNT_BYTECODE_ID: u8 = 0x44; // ASCII code for the latter 'D'
+
+    /// Identifier for [`Rwasm`](revm_primitives::Bytecode::Rwasm).
+    pub const RWASM_BYTECODE_ID: u8 = 0x52; // ASCII code for the letter 'R'
 }
 
 /// An Ethereum account.
@@ -47,9 +53,9 @@ impl Account {
     /// After `SpuriousDragon` empty account is defined as account with nonce == 0 && balance == 0
     /// && bytecode = None (or hash is [`KECCAK_EMPTY`]).
     pub fn is_empty(&self) -> bool {
-        self.nonce == 0 &&
-            self.balance.is_zero() &&
-            self.bytecode_hash.is_none_or(|hash| hash == KECCAK_EMPTY)
+        self.nonce == 0
+            && self.balance.is_zero()
+            && self.bytecode_hash.is_none_or(|hash| hash == KECCAK_EMPTY)
     }
 
     /// Returns an account bytecode's hash.
@@ -142,26 +148,43 @@ impl reth_codecs::Compact for Bytecode {
     where
         B: bytes::BufMut + AsMut<[u8]>,
     {
-        use compact_ids::{EIP7702_BYTECODE_ID, LEGACY_ANALYZED_BYTECODE_ID};
+        use compact_ids::{
+            EIP7702_BYTECODE_ID, LEGACY_ANALYZED_BYTECODE_ID, OWNABLE_ACCOUNT_BYTECODE_ID,
+            RWASM_BYTECODE_ID,
+        };
 
         let bytecode = self.0.bytes_ref();
         buf.put_u32(bytecode.len() as u32);
         buf.put_slice(bytecode.as_ref());
-        let len = if self.0.is_legacy() {
-            // [`REMOVED_BYTECODE_ID`] has been removed.
-            if let Some(jump_table) = self.0.legacy_jump_table() {
-                buf.put_u8(LEGACY_ANALYZED_BYTECODE_ID);
-                buf.put_u64(self.0.len() as u64);
-                let map = jump_table.as_slice();
-                buf.put_slice(map);
-                1 + 8 + map.len()
-            } else {
-                unreachable!("legacy bytecode must contain a jump table")
+
+        let len = match &self.0 {
+            RevmBytecode::BytecodeInner(_) => {
+                if self.0.is_legacy() {
+                    // [`REMOVED_BYTECODE_ID`] has been removed.
+                    if let Some(jump_table) = self.0.legacy_jump_table() {
+                        buf.put_u8(LEGACY_ANALYZED_BYTECODE_ID);
+                        buf.put_u64(self.0.len() as u64);
+                        let map = jump_table.as_slice();
+                        buf.put_slice(map);
+                        1 + 8 + map.len()
+                    } else {
+                        unreachable!("legacy bytecode must contain a jump table")
+                    }
+                } else {
+                    buf.put_u8(EIP7702_BYTECODE_ID);
+                    1
+                }
             }
-        } else {
-            buf.put_u8(EIP7702_BYTECODE_ID);
-            1
+            RevmBytecode::Rwasm(_) => {
+                buf.put_u8(RWASM_BYTECODE_ID);
+                1
+            }
+            RevmBytecode::OwnableAccount(_) => {
+                buf.put_u8(OWNABLE_ACCOUNT_BYTECODE_ID);
+                1
+            }
         };
+
         len + bytecode.len() + 4
     }
 
@@ -202,7 +225,7 @@ impl reth_codecs::Compact for Bytecode {
                     revm_bytecode::JumpTable::from_slice(buf, jump_table_len),
                 ))
             }
-            EIP7702_BYTECODE_ID => {
+            EIP7702_BYTECODE_ID | RWASM_BYTECODE_ID | OWNABLE_ACCOUNT_BYTECODE_ID => {
                 // EIP-7702 bytecode objects will be decoded from the raw bytecode
                 Self(RevmBytecode::new_raw(bytes))
             }

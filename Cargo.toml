@@ -150,3 +150,8 @@ redundant_pub_crate = "allow"
 significant_drop_in_scrutinee = "allow"
 significant_drop_tightening = "allow"
 too_long_first_doc_paragraph = "allow"
+
+[patch.crates-io]
+revm-primitives = { git = "https://github.com/fluentlabs-xyz/revm-rwasm", branch = "v107-patched" }
+revm-bytecode = { git = "https://github.com/fluentlabs-xyz/revm-rwasm", branch = "v107-patched" }
+revm-state = { git = "https://github.com/fluentlabs-xyz/revm-rwasm", branch = "v107-patched" }
