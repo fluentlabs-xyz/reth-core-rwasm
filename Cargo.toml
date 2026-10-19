@@ -62,7 +62,8 @@ syn = "2.0"
 
 # test deps
 test-fuzz = "7"
-proptest = "1.6"
+# proptest-arbitrary-interop 0.1 requires proptest's rand 0.9 API.
+proptest = ">=1.6, <1.12"
 proptest-arbitrary-interop = "0.1"
 rstest = "0.26.1"
 similar-asserts = { version = "1.5.0", features = ["serde"] }
@@ -153,3 +154,6 @@ too_long_first_doc_paragraph = "allow"
 
 [patch.crates-io]
 alloy-genesis = { git = "https://github.com/alloy-rs/alloy", rev = "d2b86e1b6a29a0ca6cd40d67c56914d871315a45" }
+revm-primitives = { git = "https://github.com/fluentlabs-xyz/revm-rwasm", branch = "v120-patched" }
+revm-bytecode = { git = "https://github.com/fluentlabs-xyz/revm-rwasm", branch = "v120-patched" }
+revm-state = { git = "https://github.com/fluentlabs-xyz/revm-rwasm", branch = "v120-patched" }

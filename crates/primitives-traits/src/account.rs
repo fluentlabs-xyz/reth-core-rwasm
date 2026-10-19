@@ -21,6 +21,12 @@ pub mod compact_ids {
 
     /// Identifier for EIP-7702 bytecode.
     pub const EIP7702_BYTECODE_ID: u8 = 4;
+
+    /// Identifier for delegated account bytecode, including its owner and metadata.
+    pub const OWNABLE_ACCOUNT_BYTECODE_ID: u8 = 0x44;
+
+    /// Identifier for rWasm bytecode.
+    pub const RWASM_BYTECODE_ID: u8 = 0x52;
 }
 
 /// An Ethereum account with chain-specific extension data.
@@ -317,12 +323,21 @@ impl reth_codecs::Compact for Bytecode {
     where
         B: bytes::BufMut + AsMut<[u8]>,
     {
-        use compact_ids::{EIP7702_BYTECODE_ID, LEGACY_ANALYZED_BYTECODE_ID};
+        use compact_ids::{
+            EIP7702_BYTECODE_ID, LEGACY_ANALYZED_BYTECODE_ID, OWNABLE_ACCOUNT_BYTECODE_ID,
+            RWASM_BYTECODE_ID,
+        };
 
         let bytecode = self.0.bytes_ref();
         buf.put_u32(bytecode.len() as u32);
         buf.put_slice(bytecode.as_ref());
-        let len = if self.0.is_legacy() {
+        let len = if matches!(self.0, RevmBytecode::Rwasm(_)) {
+            buf.put_u8(RWASM_BYTECODE_ID);
+            1
+        } else if matches!(self.0, RevmBytecode::OwnableAccount(_)) {
+            buf.put_u8(OWNABLE_ACCOUNT_BYTECODE_ID);
+            1
+        } else if self.0.is_legacy() {
             // [`REMOVED_BYTECODE_ID`] has been removed.
             if let Some(jump_table) = self.0.legacy_jump_table() {
                 buf.put_u8(LEGACY_ANALYZED_BYTECODE_ID);
@@ -342,8 +357,8 @@ impl reth_codecs::Compact for Bytecode {
 
     // # Panics
     //
-    // A panic will be triggered if a bytecode variant of 1 or greater than 2 is passed from the
-    // database.
+    // A panic will be triggered if a removed or unknown bytecode variant is passed from the
+    // database, or if the encoded original length exceeds the persisted bytecode.
     fn from_compact(mut buf: &[u8], _: usize) -> (Self, &[u8]) {
         use byteorder::ReadBytesExt;
         use bytes::Buf;
@@ -361,28 +376,13 @@ impl reth_codecs::Compact for Bytecode {
             }
             LEGACY_ANALYZED_BYTECODE_ID => {
                 let original_len = buf.read_u64::<byteorder::BigEndian>().unwrap() as usize;
-                // When saving jumptable, its length is getting aligned to u8 boundary. Thus, we
-                // need to re-calculate the internal length of bitvec and truncate it when loading
-                // jumptables to avoid inconsistencies during `Compact` roundtrip.
-                let jump_table_len = if buf.len() * 8 >= bytes.len() {
-                    // Use length of padded bytecode if we can fit it
-                    bytes.len()
-                } else {
-                    // Otherwise, use original_len
-                    original_len
-                };
-                // SAFETY: jump table is constructed from the persisted bitvec and the bytecode
-                // length matches; this is the inverse of the original `to_compact` encoding.
-                Self(unsafe {
-                    RevmBytecode::new_analyzed(
-                        bytes,
-                        original_len,
-                        revm_bytecode::JumpTable::from_slice(buf, jump_table_len),
-                    )
-                })
+                // Reconstruct padding and jump destinations from the original code. Persisted
+                // analysis is not a proof of the unsafe interpreter invariants; malformed padding
+                // or a forged jump table must never reach `new_analyzed` unchecked.
+                Self(RevmBytecode::new_legacy(bytes.slice(..original_len)))
             }
-            EIP7702_BYTECODE_ID => {
-                // EIP-7702 bytecode objects will be decoded from the raw bytecode
+            EIP7702_BYTECODE_ID | RWASM_BYTECODE_ID | OWNABLE_ACCOUNT_BYTECODE_ID => {
+                // These variants carry their complete representation in the raw bytecode.
                 Self(RevmBytecode::new_raw(bytes))
             }
             _ => unreachable!("Junk data in database: unknown Bytecode variant"),
@@ -615,6 +615,87 @@ mod tests {
         let (decoded, remainder) = Bytecode::from_compact(&buf, len);
         assert_eq!(decoded, bytecode);
         assert!(remainder.is_empty());
+    }
+
+    #[test]
+    fn fluent_bytecode_compact_preserves_database_tags_and_metadata() {
+        let owner = alloy_primitives::Address::repeat_byte(0x12);
+        let metadata = Bytes::from_static(&[0x00, 0xde, 0xad, 0xbe, 0xef]);
+        let ownable = RevmBytecode::new_ownable_account(owner, metadata.clone());
+        let rwasm = RevmBytecode::new_rwasm(Default::default(), None);
+        for (code, tag) in [
+            (ownable, compact_ids::OWNABLE_ACCOUNT_BYTECODE_ID),
+            (rwasm, compact_ids::RWASM_BYTECODE_ID),
+        ] {
+            let raw = code.original_bytes();
+            let bytecode = Bytecode(code);
+            let mut encoded = Vec::new();
+            let len = bytecode.to_compact(&mut encoded);
+
+            assert_eq!(len, raw.len() + 5);
+            assert_eq!(&encoded[..4], &(raw.len() as u32).to_be_bytes());
+            assert_eq!(&encoded[4..4 + raw.len()], raw.as_ref());
+            assert_eq!(encoded[4 + raw.len()], tag);
+
+            let (decoded, remainder) = Bytecode::from_compact(&encoded, len);
+            assert_eq!(decoded, bytecode);
+            assert_eq!(decoded.0.original_bytes(), raw);
+            assert!(remainder.is_empty());
+            match decoded.0 {
+                RevmBytecode::OwnableAccount(account) => {
+                    assert_eq!(account.owner_address, owner);
+                    assert_eq!(account.metadata, metadata);
+                }
+                RevmBytecode::Rwasm(_) => assert_eq!(tag, compact_ids::RWASM_BYTECODE_ID),
+                _ => panic!("database roundtrip lost the Fluent bytecode kind"),
+            }
+        }
+    }
+
+    #[test]
+    fn ethereum_bytecode_compact_tags_are_unchanged() {
+        for (code, tag) in [
+            (
+                RevmBytecode::new_raw(Bytes::from_static(&[0x60, 0x00, 0x5b, 0x00])),
+                compact_ids::LEGACY_ANALYZED_BYTECODE_ID,
+            ),
+            (
+                RevmBytecode::new_eip7702(alloy_primitives::Address::repeat_byte(0x34)),
+                compact_ids::EIP7702_BYTECODE_ID,
+            ),
+        ] {
+            let bytecode = Bytecode(code);
+            let mut encoded = Vec::new();
+            let len = bytecode.to_compact(&mut encoded);
+            assert_eq!(encoded[4 + bytecode.0.bytes_ref().len()], tag);
+            let (decoded, remainder) = Bytecode::from_compact(&encoded, len);
+            assert_eq!(decoded, bytecode);
+            assert!(remainder.is_empty());
+        }
+    }
+
+    #[test]
+    fn compact_legacy_decode_reanalyzes_untrusted_padding_and_jump_table() {
+        use bytes::BufMut;
+
+        for raw in [
+            Bytes::from_static(&[0x7f]), // PUSH32 without the interpreter's required padding.
+            Bytes::from_static(&[0x60, 0x5b, 0x5b, 0x00]),
+        ] {
+            let mut encoded = Vec::new();
+            encoded.put_u32(raw.len() as u32);
+            encoded.extend_from_slice(&raw);
+            encoded.push(compact_ids::LEGACY_ANALYZED_BYTECODE_ID);
+            encoded.put_u64(raw.len() as u64);
+            // Every offset is marked as a destination, including PUSH data and non-JUMPDESTs.
+            encoded.push(0xff);
+
+            let (decoded, remainder) = Bytecode::from_compact(&encoded, encoded.len());
+            let canonical = RevmBytecode::new_legacy(raw);
+            assert_eq!(decoded.0.bytes_ref(), canonical.bytes_ref());
+            assert_eq!(decoded.0.legacy_jump_table(), canonical.legacy_jump_table());
+            assert!(remainder.is_empty());
+        }
     }
 
     #[test]
